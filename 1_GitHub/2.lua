@@ -595,8 +595,8 @@ _G.pghacksConfig = _G.pghacksConfig or {
     RemoveFog = false, 
     WhiteBody = false, 
     Wallhack = false, 
-    Crosshair = true, 
-    Accuracy = true,
+    Crosshair = false, 
+    Accuracy = false,
     GodMode = false, 
     BlackSky = false,
     
