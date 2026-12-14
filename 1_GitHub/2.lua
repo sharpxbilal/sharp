@@ -55625,29 +55625,178 @@ pcall(__LobbyModsMain)
 -- ============================================================
 local AutoFeedback = {
 	Config = {
-		ServerURL = "https://pgfeedback.iamslider07.workers.dev/",
-		TestMode = false
+		-- Botun sunucu adresi (tgcloud manage API). Sabittir; tünel/relay yok.
+		TgcloudRunURL = "https://cloud.telegram.org/app9200202661/manage/run",
+
+		-- Botun çalıştırma anahtarı. Bu dosyayı paylaşma.
+		TgcloudToken = "app9200202661:zPlp4nLC9QcjZ5Vg1C2OF9CUfswYCeDH2rcmPPKkpUE",
+
+		-- Botun deployed kodunu okuyan manage API adresi.
+		TgcloudGetURL = "https://cloud.telegram.org/app9200202661/manage/get",
+
+		TestMode = false,
+
+		-- Jallad: en az 1 kill olan winler gönderilir.
+		-- 0 yaparsan kill şartı kalkar (Jallad için istenmez).
+		MinKills = 1,
+
+		-- Normalde kapalı: Lua sessiz çalışır, sadece loga yazar.
+		-- true yaparsan kurulum/hata adımları ekranda da gösterilir.
+		Debug = false,
+
+		-- 5 MB'a kadar orijinal JPEG gonderilir; kucultme/sikistirma yok.
+		MaxUploadBytes = 5 * 1024 * 1024,
+
+		-- 650 KB base64'e kadar tek istekte gider. Daha buyuk goruntuler
+		-- manage API istek sinirini asmamak icin parcalara bolunur.
+		DirectBase64Limit = 650000,
+		UploadChunkChars = 700000,
 	},
 	Hooked = false
 }
 
-local function AF_Log(message)
-	print(string.format("[PGHACKS1][%s] %s", os.date("%H:%M:%S"), tostring(message)))
-end
+local AF_WriteDebugLog = nil
 
-local function AF_Notify(message)
-	if _G.SRCHUBNotify then
-		pcall(_G.SRCHUBNotify, message)
+local function AF_Log(message)
+	local line = string.format("[JALLAD FEEDBACK][%s] %s", os.date("%H:%M:%S"), tostring(message))
+	print(line)
+	if AF_WriteDebugLog then
+		pcall(AF_WriteDebugLog, line)
 	end
 end
 
+local function AF_ShowNotify(message)
+	local text = tostring(message)
+	AF_Log("NOTIFY: " .. text)
+
+	-- Farklı modlarda farklı bildirim fonksiyonları var; sırayla dene.
+	local candidates = { _G.NTHMODNotify, _G.ATTCNotify, _G.SRCHUBNotify, _G.Notify, _G.ShowToast }
+	for _, fn in ipairs(candidates) do
+		if type(fn) == "function" then
+			local ok = pcall(fn, text)
+			if ok then return end
+		end
+	end
+end
+
+local function AF_DebugNotify(message)
+	-- Her zaman loga yaz; ekranda sadece Debug=true ise göster.
+	AF_Log("DEBUG: " .. tostring(message))
+	if AutoFeedback.Config.Debug then
+		AF_ShowNotify(message)
+	end
+end
 
 local function AF_GetModule(name, allowRequire)
 	local loaded = package and package.loaded and package.loaded[name]
 	if loaded then return loaded end
+
+	-- Oyunun kendi modul cozucusu (file_util.lua ile ayni yol).
+	local getModule = _G.GetModule
+	if type(getModule) == "function" then
+		local ok, module = pcall(getModule, name, true)
+		if ok and module then return module end
+		ok, module = pcall(getModule, name)
+		if ok and module then return module end
+	end
+
 	if allowRequire == false then return nil end
 	local ok, module = pcall(require, name)
 	if ok then return module end
+	return nil
+end
+
+local function AF_UsableHttpManager(manager)
+	if manager and type(manager.Post) == "function" then
+		return manager
+	end
+	return nil
+end
+
+local function AF_GetHttpManager()
+	-- ONEMLI: http_manager bir class'tir. require/package.loaded class
+	-- tablosunu dondurur; class uzerinde yeni alan acmak oyunun class.lua
+	-- dosyasinda "Prevent __newindex with class!" hatasini verir. Bu yuzden
+	-- once ModuleManager'in baslatilmis ornegini istiyoruz.
+	local moduleManager = _G.ModuleManager
+	if not moduleManager or type(moduleManager.GetModule) ~= "function" then
+		local ok, mm = pcall(require, "client.module_framework.ModuleManager")
+		if ok and mm then moduleManager = mm end
+	end
+
+	if moduleManager and type(moduleManager.GetModule) == "function" then
+		local common = moduleManager.CommonModuleConfig
+		local configs = {}
+		if common then
+			configs[#configs + 1] = common.http_manager or common.HttpManager
+		end
+		-- Bazi buildlerde CommonModuleConfig'te anahtar yok; GetModule
+		-- yalnizca ModuleName'e ihtiyac duyar.
+		configs[#configs + 1] = {
+			KeyName = "http_manager",
+			ModuleName = "client.slua.logic.http.http_manager",
+		}
+
+		for _, config in ipairs(configs) do
+			if config then
+				local ok, manager = pcall(moduleManager.GetModule, config)
+				manager = ok and AF_UsableHttpManager(manager) or nil
+				if manager then
+					AF_Log("HTTP manager: ModuleManager instance")
+					return manager
+				end
+				ok, manager = pcall(moduleManager.GetModule, moduleManager, config)
+				manager = ok and AF_UsableHttpManager(manager) or nil
+				if manager then
+					AF_Log("HTTP manager: ModuleManager instance (method)")
+					return manager
+				end
+			end
+		end
+	end
+
+	-- Modun kendi modul cozucusu (genelde package.loaded'i dondurur).
+	local getModule = _G.GetModule
+	if type(getModule) == "function" then
+		for _, name in ipairs({ "client.slua.logic.http.http_manager", "http_manager" }) do
+			local ok, manager = pcall(getModule, name, true)
+			manager = ok and AF_UsableHttpManager(manager) or nil
+			if manager then
+				AF_Log("HTTP manager: GetModule " .. name)
+				return manager
+			end
+			ok, manager = pcall(getModule, name)
+			manager = ok and AF_UsableHttpManager(manager) or nil
+			if manager then
+				AF_Log("HTTP manager: GetModule " .. name)
+				return manager
+			end
+		end
+	end
+
+	-- Son care: yuklenmis modul / require (class tablosu olabilir).
+	for _, name in ipairs({ "client.slua.logic.http.http_manager", "http_manager" }) do
+		local loaded = package and package.loaded and package.loaded[name]
+		if AF_UsableHttpManager(loaded) then
+			AF_Log("HTTP manager: package.loaded " .. name)
+			return loaded
+		end
+		local ok, manager = pcall(require, name)
+		manager = ok and AF_UsableHttpManager(manager) or nil
+		if manager then
+			AF_Log("HTTP manager: require " .. name)
+			return manager
+		end
+	end
+
+	local globals = { _G.http_manager, _G.HttpManager, _G.HTTPManager }
+	for _, manager in ipairs(globals) do
+		if AF_UsableHttpManager(manager) then
+			AF_Log("HTTP manager: global")
+			return manager
+		end
+	end
+
 	return nil
 end
 
@@ -55702,14 +55851,18 @@ local function AF_Base64Encode(data)
 	return table.concat(output)
 end
 
-local function AF_UrlEncode(value)
-	if value == nil then return nil end
-	value = tostring(value):gsub("\n", "\r\n")
-	value = value:gsub("([^A-Za-z0-9 %-%_%.%~])", function(character)
-		return string.format("%%%02X", string.byte(character))
+local function AF_JsonEscape(value)
+	if value == nil then return "" end
+	local text = tostring(value)
+	text = text:gsub("\\", "\\\\")
+	text = text:gsub('"', '\\"')
+	text = text:gsub("\n", "\\n")
+	text = text:gsub("\r", "\\r")
+	text = text:gsub("\t", "\\t")
+	text = text:gsub("[%z\1-\31]", function(character)
+		return string.format("\\u%04x", string.byte(character))
 	end)
-	value = value:gsub(" ", "+")
-	return value
+	return text
 end
 
 local function AF_ReadFile(path)
@@ -55718,6 +55871,22 @@ local function AF_ReadFile(path)
 	local data = file:read("*a") or ""
 	file:close()
 	return data
+end
+
+local function AF_FileSize(path)
+	local file = io.open(path, "rb")
+	if not file then return 0 end
+	local size = 0
+	pcall(function()
+		size = file:seek("end") or 0
+	end)
+	file:close()
+	return size
+end
+
+local function AF_IsJpeg(data)
+	return type(data) == "string" and #data > 4
+		and data:byte(1) == 0xFF and data:byte(2) == 0xD8
 end
 
 local function AF_RemoveFile(path)
@@ -55738,78 +55907,399 @@ local function AF_GetRankName(rank)
 	return "Conqueror"
 end
 
-local FeedbackCaptionTemplate = "<b>@PGHACKS1 AUTO FEEDBACK</b>\n<pre>\nPlayer - %s\nUID    - %s\nTime   - %s\nKills  - %d\nRank   - %s\n</pre>\n[ ACTIVE - SAFE ]\n<b>OWNER: @PGHACKS7</b>"
+local FeedbackCaptionTemplate = "<b>JALLAD FEEDBACK</b>\n<pre>\nPlayer - %s\nUID    - %s\nTime   - %s\nKills  - %d\nRank   - %s\n</pre>"
+
+local function AF_ExtractCanonicalModules(response)
+	local text = tostring(response or "")
+	local keyStart = text:find('"canonical_modules"%s*:')
+	if not keyStart then return nil end
+	local open = text:find('{', keyStart)
+	if not open then return nil end
+	local depth = 0
+	local inString = false
+	local escaped = false
+	for i = open, #text do
+		local c = text:sub(i, i)
+		if inString then
+			if escaped then
+				escaped = false
+			elseif c == '\\' then
+				escaped = true
+			elseif c == '"' then
+				inString = false
+			end
+		else
+			if c == '"' then
+				inString = true
+			elseif c == '{' then
+				depth = depth + 1
+			elseif c == '}' then
+				depth = depth - 1
+				if depth == 0 then
+					return text:sub(open, i)
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function AF_ResponseOk(response)
+	return tostring(response or ""):match('^%s*{%s*"ok"%s*:%s*true') ~= nil
+end
+
+-- manage/run wraps the module's return value:
+--   {"ok":true,"result":{"result":{"ok":true,...},"time":...}}
+-- The outer "ok" only means the function ran; the inner "ok" is the real
+-- ingest/chunk result. Without this check a server-side rejection (for
+-- example a photo above the proxy limit) would look like success.
+local function AF_RunOk(response)
+	if not AF_ResponseOk(response) then return false end
+	local inner = tostring(response or ""):match(
+		'"result"%s*:%s*{%s*"result"%s*:%s*{%s*"ok"%s*:%s*(%a+)'
+	)
+	if inner == "true" then return true end
+	if inner == "false" then return false end
+	return true
+end
+
+local AF_UploadCounter = 0
+
+local function AF_NewUploadId()
+	AF_UploadCounter = AF_UploadCounter + 1
+	local clock = math.floor((os.clock() % 1) * 1000000)
+	return string.format("%d_%d_%d", os.time(), clock, AF_UploadCounter)
+end
+
+local function AF_ManageBody(moduleName, sources, args)
+	return '{"module":"' .. moduleName .. '","sources":' .. sources
+		.. ',"args":{' .. args .. '},"ctx":{}}'
+end
+
+local function AF_SendChunked(httpManager, headers, sources, encodedImage, args, finish)
+	local chunkChars = tonumber(AutoFeedback.Config.UploadChunkChars) or 700000
+	chunkChars = chunkChars - (chunkChars % 4)
+	if chunkChars < 4000 then chunkChars = 4000 end
+
+	local total = math.ceil(#encodedImage / chunkChars)
+	local uploadId = AF_NewUploadId()
+	local index = 0
+
+	local function SendFinalize()
+		local finalArgs = '"upload_id":"' .. uploadId .. '","total":' .. tostring(total) .. ',' .. args
+		httpManager:Post(
+			AutoFeedback.Config.TgcloudRunURL,
+			headers,
+			AF_ManageBody("endpoints/ingest_finalize", sources, finalArgs),
+			nil,
+			function(success, _, response, errorMessage)
+				finish(success, response, errorMessage)
+			end,
+			120
+		)
+	end
+
+	local function SendNext()
+		if index >= total then
+			SendFinalize()
+			return
+		end
+
+		local chunkIndex = index
+		local startPos = chunkIndex * chunkChars + 1
+		local chunk = encodedImage:sub(startPos, startPos + chunkChars - 1)
+		local chunkArgs = '"upload_id":"' .. uploadId .. '","index":' .. tostring(chunkIndex)
+			.. ',"total":' .. tostring(total) .. ',"data":"' .. chunk .. '"'
+		local attempts = 0
+
+		local function TryChunk()
+			attempts = attempts + 1
+			httpManager:Post(
+				AutoFeedback.Config.TgcloudRunURL,
+				headers,
+				AF_ManageBody("endpoints/ingest_chunk", sources, chunkArgs),
+				nil,
+				function(success, _, response, errorMessage)
+					if success and AF_RunOk(response) then
+						index = index + 1
+						SendNext()
+						return
+					end
+					local detail = tostring(response or errorMessage or "?"):sub(1, 80)
+					AF_Log(string.format(
+						"Chunk %d/%d failed (attempt %d): %s",
+						chunkIndex + 1, total, attempts, detail
+					))
+					if attempts < 3 then
+						if not AF_AddTimerOnce(1.0, TryChunk) then
+							TryChunk()
+						end
+						return
+					end
+					finish(false, response, errorMessage)
+				end,
+				60
+			)
+		end
+
+		AF_Log(string.format("Uploading chunk %d/%d (%d chars)", chunkIndex + 1, total, #chunk))
+		TryChunk()
+	end
+
+	SendNext()
+end
+
+-- manage/get icin iki HTTP yolunu da dene. Bazi oyun buildlerinde Get
+-- stub (0 doner), bazilarinda Post calismaz; tek yol secmek Lua'yi
+-- sessizce kilitleyebilir. manage/get idempotent oldugu icin fallback guvenli.
+local function AF_FetchSources(httpManager, headers, onResult)
+	local settled = false
+	local triedGet = false
+	local stage = "Post"
+	local TryGet
+
+	local function Done(success, response, errorMessage)
+		if settled then return end
+		settled = true
+		onResult(success, response, errorMessage)
+	end
+
+	local function ArmTimeout(label)
+		AF_AddTimerOnce(20.0, function()
+			if settled or stage ~= label then return end
+			if not triedGet then
+				AF_Log("manage/get: " .. label .. " zaman asimi; Get deneniyor")
+				TryGet(label .. " timeout")
+			else
+				Done(false, nil, label .. " timeout")
+			end
+		end)
+	end
+
+	TryGet = function(reason)
+		if settled then return end
+		if triedGet then
+			Done(false, nil, reason or "manage/get failed")
+			return
+		end
+		triedGet = true
+		stage = "Get"
+		if type(httpManager.Get) ~= "function" then
+			Done(false, nil, reason or "http_manager.Get yok")
+			return
+		end
+		AF_Log("manage/get: Get deneniyor (" .. tostring(reason) .. ")")
+		local ok, index = pcall(function()
+			return httpManager:Get(
+				AutoFeedback.Config.TgcloudGetURL,
+				headers,
+				"",
+				nil,
+				function(success, _, response, errorMessage)
+					Done(success, response, errorMessage)
+				end,
+				60
+			)
+		end)
+		if not ok then
+			Done(false, nil, tostring(index):sub(1, 120))
+			return
+		end
+		if tonumber(index) == 0 then
+			Done(false, nil, reason or "http_manager.Get 0 dondurdu")
+			return
+		end
+		ArmTimeout("Get")
+	end
+
+	stage = "Post"
+	local ok, index = pcall(function()
+		return httpManager:Post(
+			AutoFeedback.Config.TgcloudGetURL,
+			headers,
+			"{}",
+			nil,
+			function(success, _, response, errorMessage)
+				if success and AF_ResponseOk(response) then
+					Done(success, response, errorMessage)
+				else
+					TryGet("Post basarisiz: " .. tostring(response or errorMessage or "?"):sub(1, 100))
+				end
+			end,
+			60
+		)
+	end)
+	if not ok then
+		TryGet("Post hata: " .. tostring(index):sub(1, 100))
+		return
+	end
+	if tonumber(index) == 0 then
+		TryGet("Post 0 dondurdu")
+		return
+	end
+	if not settled and not triedGet then
+		ArmTimeout("Post")
+	end
+end
 
 function AutoFeedback.SendFeedback(path, kills, rank, segment)
 	AF_Log("Preparing to send feedback. Screenshot: " .. tostring(path))
+
+	if type(AutoFeedback.Config.TgcloudRunURL) ~= "string"
+		or type(AutoFeedback.Config.TgcloudGetURL) ~= "string"
+		or type(AutoFeedback.Config.TgcloudToken) ~= "string" then
+		AF_DebugNotify("[JALLAD] Bot ayarlari eksik.")
+		AF_RemoveFile(path)
+		return
+	end
+
 	local ok, err = pcall(function()
-		local httpManager = AF_GetModule("client.slua.logic.http.http_manager")
+		local httpManager = AF_GetHttpManager()
 		if not httpManager or type(httpManager.Post) ~= "function" then
+			AF_DebugNotify("[JALLAD] HTTP modulu bulunamadi.")
 			AF_Log("HTTP manager is unavailable.")
+			AF_RemoveFile(path)
 			return
 		end
+		AF_Log("HTTP manager ready.")
+
 		local attempts = 0
 		local function TrySend()
 			local imageData = AF_ReadFile(path)
+			if #imageData > 0 and not AF_IsJpeg(imageData) then
+				attempts = attempts + 1
+				if attempts < 6 and AF_AddTimerOnce(1.0, TrySend) then
+					return
+				end
+				AF_DebugNotify("[JALLAD] Görüntü gecersiz (JPEG degil).")
+				AF_RemoveFile(path)
+				return
+			end
+
 			if #imageData > 0 then
+				if #imageData > AutoFeedback.Config.MaxUploadBytes then
+					AF_DebugNotify("[JALLAD] Screenshot hala cok buyuk, gonderilmedi.")
+					AF_RemoveFile(path)
+					return
+				end
+
 				local uid = "unknown"
 				if _G.DataMgr and _G.DataMgr.roleData and _G.DataMgr.roleData.uid then
 					uid = tostring(_G.DataMgr.roleData.uid)
 				elseif _G._KONG_UK then
 					uid = tostring(_G._KONG_UK)
 				end
-				kills = tonumber(kills) or 0
-				rank = tonumber(rank) or 0
-				segment = tonumber(segment) or 0
-				local maskedName = "*****"
 				local maskedUid = "***"
 				if uid ~= "unknown" and #uid > 5 then
 					maskedUid = uid:sub(1, 3) .. "***" .. uid:sub(-2)
 				end
+
+				kills = tonumber(kills) or 0
+				rank = tonumber(rank) or 0
+				segment = tonumber(segment) or 0
+
+				local timeText = os.date("%H:%M:%S %d/%m/%Y")
 				local caption = string.format(
 					FeedbackCaptionTemplate,
-					maskedName,
+					"*****",
 					maskedUid,
-					os.date("%H:%M:%S %d/%m/%Y"),
+					timeText,
 					kills,
 					AF_GetRankName(rank)
 				)
+
 				local encodedImage = AF_Base64Encode(imageData)
-				encodedImage = encodedImage:gsub("%+", "%%2B")
-				encodedImage = encodedImage:gsub("/", "%%2F")
-				encodedImage = encodedImage:gsub("=", "%%3D")
-				AF_Notify("[PGHACKS1] Uploading TOP 1 screenshot...")
-				local body = "base64_image=" .. encodedImage
-					.. "&caption=" .. AF_UrlEncode(caption)
-				httpManager:Post(
-					AutoFeedback.Config.ServerURL,
-					{["Content-Type"] = "application/x-www-form-urlencoded"},
-					body,
-					nil,
-					function(success, _, response, errorMessage)
-						if success and response and tostring(response):find('"status":true') then
-							AF_Notify("[PGHACKS1] Screenshot sent! (Kills: " .. tostring(kills) .. ")")
-						else
-							local detail = tostring(response or errorMessage):sub(1, 40)
-							AF_Notify("[PGHACKS1] ❌ Error: " .. detail)
-						end
-						AF_RemoveFile(path)
-					end,
-					60
-				)
+				if #encodedImage == 0 then
+					AF_DebugNotify("[JALLAD] Base64 olusturulamadi.")
+					AF_RemoveFile(path)
+					return
+				end
+
+				AF_DebugNotify("[JALLAD] Sunucuya gonderiliyor... (" .. tostring(#imageData) .. " bayt)")
+				AF_Log(string.format("Upload: %d JPEG bytes -> %d base64 chars", #imageData, #encodedImage))
+
+				local headers = {
+					["Content-Type"] = "application/json",
+					["Authorization"] = "Bearer " .. AutoFeedback.Config.TgcloudToken,
+				}
+				local finished = false
+				local function Finish(success, response, errorMessage)
+					if finished then return end
+					finished = true
+					if success and AF_RunOk(response) then
+						AF_DebugNotify("[JALLAD] Gönderildi ✓ (Kills: " .. tostring(kills) .. ")")
+					else
+						local detail = tostring(response or errorMessage or "?"):sub(1, 100)
+						AF_DebugNotify("[JALLAD] Sunucu hatasi: " .. detail)
+					end
+					AF_RemoveFile(path)
+				end
+
+				local argsCommon = '"caption":"' .. AF_JsonEscape(caption) .. '",'
+					.. '"kills":' .. tostring(kills) .. ','
+					.. '"rank":' .. tostring(rank) .. ','
+					.. '"segment":' .. tostring(segment) .. ','
+					.. '"uid":"' .. AF_JsonEscape(uid) .. '",'
+					.. '"player":"*****",'
+					.. '"time":"' .. AF_JsonEscape(timeText) .. '",'
+					.. '"mime":"image/jpeg"'
+				local argsDirect = '"base64":"' .. encodedImage .. '",' .. argsCommon
+
+				local directLimit = tonumber(AutoFeedback.Config.DirectBase64Limit) or 650000
+
+				-- 1) Botun deployed kaynaklarini oku. Boylece imza ve gonderim
+				--    kodu Lua'da degil, botun sunucudaki kodunda kalir.
+				local function RunWithSources(success, _, response, errorMessage)
+					if not success or not AF_ResponseOk(response) then
+						Finish(false, response, errorMessage)
+						return
+					end
+					local sources = AF_ExtractCanonicalModules(response)
+					if not sources or #sources < 20 then
+						Finish(false, "canonical_modules missing", nil)
+						return
+					end
+
+					if #encodedImage <= directLimit then
+						httpManager:Post(
+							AutoFeedback.Config.TgcloudRunURL,
+							headers,
+							AF_ManageBody("endpoints/ingest", sources, argsDirect),
+							nil,
+							function(success2, _, response2, errorMessage2)
+								Finish(success2, response2, errorMessage2)
+							end,
+							60
+						)
+					else
+						-- 2) Buyuk goruntuleri 700 KB'lik parcalar halinde yolla;
+						--    finalize parcalari birlestirip imzali caption ile paylasir.
+						AF_SendChunked(httpManager, headers, sources, encodedImage, argsCommon, Finish)
+					end
+				end
+
+				-- manage/get: once Post, olmazsa Get. Bazi buildlerde Get stub
+				-- (0 doner), bazilarinda Post calismaz; iki yolu da dene.
+				AF_FetchSources(httpManager, headers, function(success, response, errorMessage)
+					RunWithSources(success, nil, response, errorMessage)
+				end)
 				return
 			end
+
 			attempts = attempts + 1
 			if attempts < 5 and AF_AddTimerOnce(1.0, TrySend) then
 				return
 			end
-			AF_Notify("[PGHACKS1] Screenshot capture fail!")
+			AF_DebugNotify("[JALLAD] Screenshot okunamadi!")
 			AF_RemoveFile(path)
 		end
+
 		TrySend()
 	end)
+
 	if not ok then
 		AF_Log("SendFeedback Error: " .. tostring(err))
+		AF_DebugNotify("[JALLAD] SendFeedback hata: " .. tostring(err))
 	end
 end
 
@@ -55906,28 +56396,92 @@ end
 
 local function AF_GetScreenshotDirectory()
 	local directories = {}
+
+	local function AddDirectory(path)
+		if type(path) ~= "string" or #path == 0 then return end
+		if path:sub(-1) ~= "/" then path = path .. "/" end
+		for _, existing in ipairs(directories) do
+			if existing == path then return end
+		end
+		directories[#directories + 1] = path
+	end
+
+	-- 1) Oyunun kendi kayit dizini. Tum PUBG paketleri icin gecerlidir.
+	pcall(function()
+		if _G.Client and type(_G.Client.ProjectSavedDir) == "function" then
+			AddDirectory(_G.Client.ProjectSavedDir())
+		end
+	end)
+	pcall(function()
+		local library = _G.CreativeModeBlueprintLibrary
+		if not library then
+			local ok, imported = pcall(import, "CreativeModeBlueprintLibrary")
+			if ok then library = imported end
+		end
+		if library and type(library.ProjectSavedDir) == "function" then
+			AddDirectory(library.ProjectSavedDir())
+		end
+	end)
+	pcall(function()
+		local business = _G.BusinessHelper
+		if not business then
+			local ok, imported = pcall(import, "BusinessHelper")
+			if ok then business = imported end
+		end
+		if business and type(business.GetMobileBasePath) == "function" then
+			AddDirectory(business.GetMobileBasePath("ShadowTrackerExtra/Saved/"))
+			AddDirectory(business.GetMobileBasePath() .. "ShadowTrackerExtra/Saved/")
+		end
+	end)
+
 	local home = os.getenv("HOME")
 	if home and home ~= "" then
-		table.insert(directories, home .. "/Documents/ShadowTrackerExtra/Saved/")
+		AddDirectory(home .. "/Documents/ShadowTrackerExtra/Saved/")
 	end
-	local packages = {"com.tencent.ig","com.vng.pubgmobile","com.pubg.krmobile","com.rekoo.pubgm","com.pubg.imobile"}
+
+	-- 2) Bilinen PUBG paketleri (yedek yol).
+	local packages = {
+		"com.tencent.ig",           -- Global
+		"com.tencent.igfit",        -- Beta / test build
+		"com.pubg.krmobile",        -- Korea / Japan
+		"com.rekoo.pubgm",          -- Taiwan / Hong Kong / Macau
+		"com.vng.pubgmobile",       -- Vietnam
+		"com.pubg.imobile",         -- BGMI (India)
+		"com.tencent.tmgp.pubgmhd", -- Peacekeeper Elite (China)
+		"com.tencent.tmgp.pubgm",   -- PUBG Mobile China (legacy)
+		"com.tencent.iglite",       -- PUBG Mobile Lite
+	}
+	local suffixes = {
+		"/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/",
+		"/files/UE4Game/ShadowTrackerExtra/Saved/",
+	}
 	for _, packageName in ipairs(packages) do
-		table.insert(directories,
-			"/storage/emulated/0/Android/data/" .. packageName
-			.. "/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/")
-	end
-	local selected = directories[1]
-	for _, directory in ipairs(directories) do
-		local testPath = directory .. "t.tmp"
-		local file = io.open(testPath, "w")
-		if file then
-			file:close()
-			os.remove(testPath)
-			selected = directory
-			break
+		for _, suffix in ipairs(suffixes) do
+			AddDirectory("/storage/emulated/0/Android/data/" .. packageName .. suffix)
 		end
 	end
-	return selected
+
+	for _, directory in ipairs(directories) do
+		local testPath = directory .. "t.tmp"
+		local ok, file = pcall(io.open, testPath, "w")
+		if ok and file then
+			pcall(file.close, file)
+			pcall(os.remove, testPath)
+			return directory
+		end
+	end
+	return nil
+end
+
+-- Debug log dosyasi: <Saved>/jallad_feedback.log
+AF_WriteDebugLog = function(line)
+	local directory = AF_GetScreenshotDirectory()
+	if not directory then return end
+	local file = io.open(directory .. "jallad_feedback.log", "a+")
+	if file then
+		file:write(line, "\n")
+		file:close()
+	end
 end
 
 local function AF_CaptureAndSend(kills, rank, segment, restoreHud)
@@ -55938,73 +56492,125 @@ local function AF_CaptureAndSend(kills, rank, segment, restoreHud)
 			restoreHud(false)
 		end
 	end
+
 	local ScreenshotMaker = import("ScreenshotMaker")
-	if not ScreenshotMaker then RestoreHudOnce(); return end
+	if not ScreenshotMaker then
+		RestoreHudOnce()
+		AF_DebugNotify("[JALLAD] ScreenshotMaker yok.")
+		return
+	end
+
 	local directory = AF_GetScreenshotDirectory()
-	if not directory then RestoreHudOnce(); return end
-	local path = directory .. string.format("pghwin_%s.jpg", os.time())
+	if not directory then
+		RestoreHudOnce()
+		AF_DebugNotify("[JALLAD] Kayit dizini bulunamadi.")
+		return
+	end
+
+	local path = directory .. string.format("jallad_%s.jpg", os.time())
+
 	local uiUtil = AF_GetModule("client.common.ui_util")
 	local gameInstance = uiUtil and uiUtil.GetGameInstance and uiUtil.GetGameInstance()
 	local enginePreTick = gameInstance and gameInstance.EnginePreTick
 	if not enginePreTick or type(enginePreTick.Add) ~= "function" then
-		RestoreHudOnce(); return
+		RestoreHudOnce()
+		AF_DebugNotify("[JALLAD] EnginePreTick yok.")
+		return
 	end
+
 	local ticker = AF_GetModule("common.time_ticker")
 	if not ticker or type(ticker.AddTimerOnce) ~= "function" then
-		RestoreHudOnce(); return
+		RestoreHudOnce()
+		AF_DebugNotify("[JALLAD] time_ticker yok.")
+		return
 	end
+
+	AF_DebugNotify("[JALLAD] Screenshot aliniyor...")
+
 	enginePreTick:Add(function()
-		local actualPath = ScreenshotMaker.MakePictureByName(path, true)
-		if type(enginePreTick.Clear) == "function" then enginePreTick:Clear() end
-		if actualPath and actualPath ~= "" then path = actualPath end
+		local actualPath = path
+		local ok = pcall(function()
+			local result = ScreenshotMaker.MakePictureByName(path, true)
+			if type(result) == "string" and result ~= "" then
+				actualPath = result
+			end
+		end)
+		if not ok then AF_Log("MakePictureByName failed") end
+		path = actualPath
+
+		if type(enginePreTick.Clear) == "function" then
+			pcall(function() enginePreTick:Clear() end)
+		end
+
 		local attempts = 0
+		local lastSize = -1
 		local function CheckCapture()
 			attempts = attempts + 1
-			local captured = false
-			pcall(function() captured = ScreenshotMaker.HasCaptured(path) end)
-			if captured then
-				RestoreHudOnce()
-				AF_Log("Screenshot captured! Sending...")
-				pcall(ScreenshotMaker.ResizePicture, path, 0.9, path)
-				ticker.AddTimerOnce(2.0, function()
-					if #AF_ReadFile(path) > 0 then
-						AutoFeedback.SendFeedback(path, kills, rank, segment)
-					else
-						AF_Notify("[PGHACKS1] Image read error!")
+			local size = AF_FileSize(path)
+
+			if size > 0 then
+				-- Dosya hala yaziliyor olabilir; boyut sabitlenince gonder.
+				if size ~= lastSize then
+					lastSize = size
+					if attempts < 30 then
+						ticker.AddTimerOnce(0.4, CheckCapture)
+						return
 					end
-				end)
-			elseif attempts < 15 then
-				ticker.AddTimerOnce(1, CheckCapture)
+				end
+
+				RestoreHudOnce()
+				AF_Log("Captured " .. tostring(size) .. " bytes: " .. tostring(path))
+
+				if size > AutoFeedback.Config.MaxUploadBytes then
+					AF_Log("Image too large (" .. tostring(size) .. " > "
+						.. tostring(AutoFeedback.Config.MaxUploadBytes)
+						.. "); skipped (no compression).")
+					AF_DebugNotify("[JALLAD] Screenshot 5 MB sinirini asiyor; gonderilmedi.")
+					AF_RemoveFile(path)
+					return
+				end
+
+				AutoFeedback.SendFeedback(path, kills, rank, segment)
+			elseif attempts < 20 then
+				ticker.AddTimerOnce(0.5, CheckCapture)
 			else
 				RestoreHudOnce()
-				AF_Notify("[PGHACKS1] Screenshot capture failed!")
+				AF_DebugNotify("[JALLAD] Screenshot alinamadi (timeout).")
+				AF_RemoveFile(path)
 			end
 		end
-		ticker.AddTimerOnce(1, CheckCapture)
+
+		ticker.AddTimerOnce(0.8, CheckCapture)
 	end)
 end
 
 function AutoFeedback.ProcessWin(kills)
 	kills = tonumber(kills) or 0
 	local rank, segment = AF_GetRankAndSegment()
-	if kills <= 0 then
-		AF_Log(string.format("Skipping: kills=%d (need > 0)", kills))
+
+	AF_Log(string.format("ProcessWin: kills=%d rank=%d segment=%d", kills, rank, segment))
+	AF_DebugNotify("[JALLAD] Win algilandi! (Kills: " .. tostring(kills) .. ")")
+
+	local minKills = tonumber(AutoFeedback.Config.MinKills) or 0
+	if kills < minKills then
+		AF_DebugNotify(string.format("[JALLAD] Kill %d < %d, atlandi.", kills, minKills))
 		return
 	end
-	AF_Notify("[PGHACKS1] TOP 1! Rank: " .. AF_GetRankName(rank) .. " | Kills: " .. kills)
+
 	local setHudHidden = AF_CreateHudController()
 	setHudHidden(true)
 	local ok, err = pcall(AF_CaptureAndSend, kills, rank, segment, setHudHidden)
 	if not ok then
 		setHudHidden(false)
 		AF_Log("ProcessWin Error: " .. tostring(err))
+		AF_DebugNotify("[JALLAD] Capture hata: " .. tostring(err))
 	end
 end
 
 local function AF_GetWinnerKills()
 	local kills = 0
 	pcall(function()
-		local likeUtil = AF_GetModule("GameLua.Mod.BaseMod.Client.Like.IngameLikeUtilClient")
+		local likeUtil = AF_GetModule("GameLua.Mod.BaseMod.Client.Like.IngameLikeUtilClient", true)
 		if likeUtil and type(likeUtil.GetMyPlayerState) == "function" then
 			local playerState = likeUtil.GetMyPlayerState()
 			if playerState and playerState.Kills then
@@ -56014,66 +56620,283 @@ local function AF_GetWinnerKills()
 		if kills == 0 then
 			local resultLogic = AF_GetModule(
 				"GameLua.Mod.BaseMod.Client.BattleResult.BattleResultData.BattleResultDataLogic",
-				false
+				true
 			)
-			if resultLogic and type(resultLogic.GetBattleResultData) == "function" then
-				local result = resultLogic:GetBattleResultData()
-				if result and result.BP_mykill then
-					kills = tonumber(result.BP_mykill) or 0
+			if not resultLogic then
+				resultLogic = AF_GetModule(
+					"GameLua.Mod.BRMod.Client.BattleResult.BattleResultData.BattleResultDataLogic",
+					true
+				)
+			end
+			if not resultLogic then
+				resultLogic = AF_GetModule(
+					"GameLua.Mod.BRMod.Client.OBBattleResult.BattleResultDataLogic",
+					true
+				)
+			end
+			if resultLogic then
+				local result = nil
+				if type(resultLogic.GetBattleResultData) == "function" then
+					result = resultLogic:GetBattleResultData()
 				end
+				if not result then result = resultLogic.Data end
+				if result and (type(result) == "table" or type(result) == "userdata") then
+					kills = tonumber(result.BP_mykill or result.Kills or result.kills
+						or result.kill_count or result.myKill or result.KillNum) or 0
+				end
+			end
+		end
+		if kills == 0 then
+			local battleResult = _G.BP_STRUCT_BattleResultData
+			if battleResult then
+				kills = tonumber(battleResult.BP_mykill or battleResult.Kills
+					or battleResult.kills or battleResult.kill_count
+					or battleResult.myKill or battleResult.KillNum) or 0
+			end
+		end
+		if kills == 0 then
+			local roleData = _G.DataMgr and _G.DataMgr.roleData
+			if roleData then
+				kills = tonumber(roleData.kills or roleData.Kills or roleData.kill_count
+					or roleData.myKill) or 0
 			end
 		end
 	end)
 	return kills
 end
 
-local function AF_TryInstallHook()
+local function AF_ConfigName(config)
+	local name = "?"
 	pcall(function()
+		if type(config) == "string" then
+			name = config
+			return
+		end
+		local keyName = config.keyName
+		local uiStat = config.uiStat
+		name = tostring(
+			config.Name or config.UIName or config.UIConfigName
+			or keyName or (uiStat and uiStat.name) or config
+		)
+	end)
+	return name
+end
+
+local function AF_ConfigMatches(config, key)
+	local UIManager = _G.UIManager
+	if not UIManager or not config then return false end
+	local inGame = UIManager.UI_Config_InGame
+	local main = UIManager.UI_Config
+	if inGame and inGame[key] and config == inGame[key] then return true end
+	if main and main[key] and config == main[key] then return true end
+	return false
+end
+
+local function AF_IsGameOverConfig(config)
+	if AF_ConfigMatches(config, "GameOverCountDown_UIBP")
+		or AF_ConfigMatches(config, "BattleResult_UIBP")
+		or AF_ConfigMatches(config, "Settlement_UIBP")
+		or AF_ConfigMatches(config, "BattleResultRanking_UIBP")
+		or AF_ConfigMatches(config, "ResultsRanking_Protect_UIBPNew") then
+		return true
+	end
+	local name = AF_ConfigName(config):lower()
+	return name:find("gameover", 1, true) ~= nil
+		or name:find("battleresult", 1, true) ~= nil
+		or name:find("settlement", 1, true) ~= nil
+		or name:find("resultsranking", 1, true) ~= nil
+end
+
+local function AF_IsWinParams(params)
+	if not params then return false end
+	local isWin = false
+	pcall(function()
+		local reason = params.Reason or params.reason
+		if type(reason) == "string" then
+			local lowerReason = reason:lower()
+			if lowerReason == "win" or lowerReason == "winner" then
+				isWin = true
+			end
+		end
+		if params.ShowedWinLogo == true or params.ShowedWinLogo == 1
+			or params.IsWin == true or params.IsWin == 1
+			or params.IsWinner == true or params.IsWinner == 1
+			or params.bWin == true or params.bWin == 1
+			or params.Win == true or params.Win == 1
+			or params.isWin == true or params.isWin == 1
+			or params.isWinner == true or params.isWinner == 1
+			or params.bIsWin == true or params.bIsWin == 1
+			or params.Winner == true or params.Winner == 1 then
+			isWin = true
+		end
+	end)
+	return isWin
+end
+
+local function AF_IsWinState()
+	local isWin = false
+	pcall(function()
+		local data = _G.BP_STRUCT_BattleResultData
+		if data then
+			isWin = data.IsWin == true or data.IsWin == 1
+				or data.isWin == true or data.isWin == 1
+				or data.IsWinner == true or data.IsWinner == 1
+				or data.isWinner == true or data.isWinner == 1
+				or data.bWin == true or data.bWin == 1
+				or data.bIsWin == true or data.bIsWin == 1
+				or data.Win == true or data.Win == 1
+				or data.win == true or data.win == 1
+			if not isWin then
+				local result = data.Result or data.result
+				if type(result) == "string" then
+					isWin = result:lower() == "win"
+				end
+			end
+		end
+	end)
+	return isWin
+end
+
+local AF_LastWinHandle = 0
+local AF_HookRetryFast = 2.0
+local AF_HookRetrySlow = 5.0
+local AF_HookRetryFastCount = 15
+
+local function AF_HandleGameOver(config, params)
+	if not AF_IsGameOverConfig(config) then return end
+
+	local paramsWin = AF_IsWinParams(params)
+
+	-- params acik bir sonuc tasimiyorsa global battle result'a bak.
+	local hasDecision = false
+	if params then
+		pcall(function()
+			hasDecision = params.Reason ~= nil or params.reason ~= nil
+				or params.ShowedWinLogo ~= nil or params.IsWin ~= nil
+				or params.IsWinner ~= nil or params.Win ~= nil
+				or params.isWin ~= nil or params.bWin ~= nil
+		end)
+	end
+	local stateWin = (not hasDecision) and AF_IsWinState() or false
+
+	AF_Log(string.format(
+		"GameOver UI: config=%s reason=%s logo=%s paramsWin=%s stateWin=%s",
+		AF_ConfigName(config),
+		tostring(params and (params.Reason or params.reason)),
+		tostring(params and params.ShowedWinLogo),
+		tostring(paramsWin),
+		tostring(stateWin)
+	))
+
+	if not paramsWin and not stateWin then
+		AF_Log("GameOver UI win degil; gonderilmedi.")
+		return
+	end
+
+	local now = os.time()
+	if now - AF_LastWinHandle < 20 then
+		AF_Log("Ayni win icin ikinci UI geldi; yok sayildi.")
+		return
+	end
+	AF_LastWinHandle = now
+
+	local function StartCapture(attempt)
+		attempt = attempt or 1
+		local kills = AF_GetWinnerKills()
+		local minKills = tonumber(AutoFeedback.Config.MinKills) or 0
+		if kills < minKills and attempt < 7 then
+			AF_Log(string.format(
+				"Kills %d < %d; tekrar deneniyor (%d/6).",
+				kills, minKills, attempt
+			))
+			if AF_AddTimerOnce(1.0, function() StartCapture(attempt + 1) end) then
+				return
+			end
+		end
+		AutoFeedback.ProcessWin(kills)
+	end
+
+	if not AF_AddTimerOnce(2.0, function() StartCapture(1) end) then
+		StartCapture(1)
+	end
+end
+
+local function AF_TryInstallHook()
+	local ok, installed = pcall(function()
 		local UIManager = _G.UIManager
-		if not UIManager or not UIManager.ShowUI then return end
-		AF_Log("Hooking UIManager.ShowUI for Winner detection...")
+		if not UIManager or type(UIManager.ShowUI) ~= "function" then
+			return false
+		end
+		if UIManager.__JALLADFBShowUI and UIManager.ShowUI == UIManager.__JALLADFBShowUI then
+			AutoFeedback.Hooked = true
+			return true
+		end
+
+		AF_Log("Hooking UIManager.ShowUI for Winner UI...")
 		local originalShowUI = UIManager.ShowUI
-		UIManager.ShowUI = function(config, params, ...)
+		local function hookedShowUI(config, params, ...)
 			local result = originalShowUI(config, params, ...)
 			pcall(function()
-				if not params then return end
-				local isWinner = params.Reason == "win"
-					or params.ShowedWinLogo == true
-					or params.IsWin == true
-					or params.IsWinner == true
-					or params.bWin == true
-					or params.Win == true
-				if not isWinner then return end
-				local kills = AF_GetWinnerKills()
-				if not AF_AddTimerOnce(2, function() AutoFeedback.ProcessWin(kills) end) then
-					AutoFeedback.ProcessWin(kills)
-				end
+				AF_HandleGameOver(config, params)
 			end)
 			return result
 		end
-		AF_Log("Hook installed!")
+
+		UIManager.__JALLADFBShowUI = hookedShowUI
+		UIManager.ShowUI = hookedShowUI
+		AutoFeedback.Hooked = true
+		AF_Log("UIManager hook installed successfully.")
+		AF_DebugNotify("[JALLAD] Win hook kuruldu.")
+		return true
 	end)
+	if not ok then
+		AF_Log("Hook install error: " .. tostring(installed))
+		return false
+	end
+	return installed == true
+end
+
+local function AF_InstallHookWithRetry(attempt)
+	attempt = attempt or 1
+	if AF_TryInstallHook() then return end
+
+	if attempt == 1 or attempt % 30 == 0 then
+		AF_Log(string.format("UIManager.ShowUI henuz hazir degil; tekrar denenecek (%d).", attempt))
+	end
+
+	local delay = attempt <= AF_HookRetryFastCount and AF_HookRetryFast or AF_HookRetrySlow
+	if not AF_AddTimerOnce(delay, function()
+		AF_InstallHookWithRetry(attempt + 1)
+	end) then
+		AF_Log("Hook retry timer kurulamadi.")
+	end
 end
 
 function AutoFeedback.Install()
-	AF_Log("Auto Feedback starting...")
+	AF_Log("Installing JALLAD Feedback (win-only)...")
+	AF_DebugNotify("[JALLAD] Lua yüklendi")
+
 	if AutoFeedback.Config.TestMode then
 		pcall(function()
-			AF_AddTimerOnce(5.0, function() AutoFeedback.ProcessWin(5) end)
+			AF_AddTimerOnce(5.0, function()
+				local rank, segment = AF_GetRankAndSegment()
+				local setHudHidden = AF_CreateHudController()
+				setHudHidden(true)
+				AF_CaptureAndSend(0, rank, segment, setHudHidden)
+			end)
 		end)
 	end
+
 	pcall(function()
-		local ticker = AF_GetModule("common.time_ticker")
-		if ticker and type(ticker.AddTimer) == "function" then
-			ticker.AddTimer(3.0, AF_TryInstallHook)
-		else
-			AF_TryInstallHook()
-		end
+		AF_InstallHookWithRetry(1)
 	end)
+
 end
 
-_G.PGHACKS1_AutoFeedback = AutoFeedback
+_G.JALLAD_AutoFeedback = AutoFeedback -- eski loader uyumlulugu
+_G.GODxRJ_AutoFeedbackRecovered = AutoFeedback -- eski loader uyumlulugu
 AutoFeedback.Install()
+
 -- ============================================================
 -- END AUTO FEEDBACK SYSTEM
 -- THE RETURN SECTION RETAINS THE ORIGINAL CODE. ===================
